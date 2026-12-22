@@ -27,14 +27,15 @@ The cache location is set as a class attribute:
     HashCache - stores joblib.dump pickle strings in files named by hash
 
 
-    SqlCache - stores orjson serialized data in a sqlite3 database by hash key
+    SqlCache - stores JSON serialized data in a sqlite3 database by hash key
 
-    JsonCache - stores orjson serialized data in json files, compatible with maggma
+    JsonCache - stores JSON serialized data in json files, compatible with maggma
 
 SqlCache and JsonCache tag numpy arrays, numpy scalars and tuples when they are
 serialized, so a cache hit returns the same types as the miss that stored it.
-Other objects must be JSON serializable by orjson (or by the `default`
-function you set on the class).
+Datetimes, UUIDs, enums and dataclasses are also accepted (stored as strings,
+values and dicts). Other objects must be JSON serializable (or handled by the
+`default` function you set on the class).
 
 
 This is still alpha, proof of concept code. Test it a lot for your use case. The
@@ -89,9 +90,14 @@ did not change the hash, and stale results were returned.
 
 """
 
+import dataclasses
+import datetime
+import enum
 import inspect
 import joblib
+import json
 import types
+import uuid
 import os
 from pathlib import Path
 import pprint
@@ -108,7 +114,7 @@ _TYPE_KEY = "__pycse_type__"
 def _encode(obj):
     """Recursively tag OBJ so that _decode can rebuild numpy arrays and tuples.
 
-    orjson turns arrays and tuples into lists, which would make a cache hit
+    JSON turns arrays and tuples into lists, which would make a cache hit
     return different types than the miss that stored the value.
     """
     if isinstance(obj, np.ndarray):
@@ -146,18 +152,44 @@ def _decode(obj):
     return obj
 
 
-def _orjson_dumps(data, default=None):
-    """Serialize DATA with orjson, tagging types JSON would lose."""
-    import orjson
+def _json_fallback(obj, default=None):
+    """Serialize types the json module does not handle natively.
 
-    return orjson.dumps(_encode(data), default=default, option=orjson.OPT_SERIALIZE_NUMPY)
+    These are the types orjson serialized natively, so caches keep accepting
+    them: datetimes (ISO 8601 strings), UUIDs, enums, dataclasses and numpy
+    values not reached by _encode (e.g. ones returned by DEFAULT). Anything else
+    is passed to DEFAULT, the user's serializing function, if there is one.
+    """
+    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
+        return obj.isoformat()
+    if isinstance(obj, uuid.UUID):
+        return str(obj)
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if default is not None:
+        return default(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def _orjson_loads(value):
-    """Deserialize VALUE written by _orjson_dumps."""
-    import orjson
+def _json_dumps(data, default=None):
+    """Serialize DATA to compact UTF-8 JSON bytes, tagging types JSON would lose."""
+    return json.dumps(
+        _encode(data),
+        default=lambda obj: _json_fallback(obj, default),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
 
-    return _decode(orjson.loads(value))
+
+def _json_loads(value):
+    """Deserialize VALUE (bytes or str) written by _json_dumps."""
+    return _decode(json.loads(value))
 
 
 def _code_signature(code):
@@ -398,7 +430,7 @@ class HashCache:
 
 
 class SqlCache(HashCache):
-    """Class decorator to cache using orjson and sqlite.
+    """Class decorator to cache using JSON and sqlite.
 
     Data is stored in a sqlite database as json.
 
@@ -406,7 +438,7 @@ class SqlCache(HashCache):
 
     cache = "cache.sqlite"
 
-    # default is a serializing function for orjson
+    # default is a serializing function for objects json cannot handle
     # I guess the signature is default(self, obj)
     default = None
 
@@ -423,7 +455,7 @@ class SqlCache(HashCache):
         DATA must be serializable to json.
 
         """
-        value = _orjson_dumps(data, default=self.default)
+        value = _json_dumps(data, default=self.default)
         with self.con:
             self.con.execute("INSERT INTO cache(hash, value) VALUES(?, ?)", (hsh, value))
 
@@ -442,7 +474,7 @@ class SqlCache(HashCache):
         if value is None:
             return False, None
         else:
-            return True, _orjson_loads(value[0])["output"]
+            return True, _json_loads(value[0])["output"]
 
     @staticmethod
     def search(query, *args):
@@ -496,7 +528,7 @@ class SqlCache(HashCache):
         with hc.con:
             cur = hc.con.execute("SELECT value FROM cache WHERE hash = ?", (hsh,))
             (value,) = cur.fetchone()  # this returns a tuple that we unpack
-            return _orjson_loads(value)["kwargs"]
+            return _json_loads(value)["kwargs"]
 
 
 class JsonCache(HashCache):
@@ -509,14 +541,12 @@ class JsonCache(HashCache):
 
     def __init__(self, function):
         """Initialize the class."""
-        import orjson
-
         self.function = function
 
         if not os.path.exists(self.cache / Path("Filestore.json")):
             os.makedirs(self.cache, exist_ok=True)
             with open(self.cache / Path("Filestore.json"), "wb") as f:
-                f.write(orjson.dumps([]))
+                f.write(b"[]")
 
     def dump_data(self, hsh, data):
         """Dump DATA into HSH."""
@@ -524,14 +554,14 @@ class JsonCache(HashCache):
         os.makedirs(hshpath.parent, exist_ok=True)
 
         with open(hshpath, "wb") as f:
-            f.write(_orjson_dumps(data, default=self.default))
+            f.write(_json_dumps(data, default=self.default))
 
     def load_data(self, hsh):
         """Load data from hsh."""
         hshpath = self.get_hashpath(hsh).with_suffix(".json")
         if os.path.exists(hshpath):
             with open(hshpath, "rb") as f:
-                data = _orjson_loads(f.read())
+                data = _json_loads(f.read())
 
             if self.verbose:
                 pp = pprint.PrettyPrinter(indent=4)
@@ -570,7 +600,7 @@ class JsonCache(HashCache):
 
         os.makedirs(hshpath.parent, exist_ok=True)
         with open(hshpath, "wb") as f:
-            f.write(_orjson_dumps(data, default=hc.default))
+            f.write(_json_dumps(data, default=hc.default))
         return hsh
 
     @staticmethod
@@ -580,4 +610,4 @@ class JsonCache(HashCache):
         hshpath = hc.get_hashpath(hsh).with_suffix(".json")
         if os.path.exists(hshpath):
             with open(hshpath, "rb") as f:
-                return _orjson_loads(f.read())["kwargs"]
+                return _json_loads(f.read())["kwargs"]

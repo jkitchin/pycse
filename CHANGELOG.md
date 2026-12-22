@@ -12,6 +12,16 @@ Notable changes to pycse. Earlier releases are described on the
   `uvx knowhow add jkitchin/pycse --skill pycse` or `npx skills add jkitchin/pycse`.
   `--mcp pycse` installs the MCP server from the new `mcp/pycse.json`, and
   `.claude-plugin/marketplace.json` makes the repo a Claude Code plugin marketplace.
+- `SqlCache` and `JsonCache` serialize with the standard library `json` module, and
+  `orjson` is no longer a dependency (it has unpatched security advisories). Existing
+  caches still load. Datetimes, UUIDs, enums and dataclasses are still accepted; NaN
+  and infinity now round-trip instead of becoming `null`, and integers over 64 bits
+  are allowed.
+
+### Security
+
+- Bumped `mistune` to 3.4.0 and `filelock` to 4.7.0 in `uv.lock` to pick up security
+  fixes.
 
 ## 2.13.0 (2026-10-24)
 
