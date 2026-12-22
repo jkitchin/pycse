@@ -310,7 +310,7 @@ class TestSqlCache:
         assert call_count == 1
 
     def test_sqlcache_with_numpy(self, temp_db_path):
-        """Test SqlCache with numpy arrays (tests orjson serialization)."""
+        """Test SqlCache with numpy arrays (tests JSON serialization)."""
         import numpy as np
 
         @SqlCache
@@ -510,3 +510,77 @@ def test_hashcache_dump_load_use_configured_cache(tmp_path, monkeypatch):
     assert not (work / "cache").exists()
     assert cache.is_dir()
     assert HashCache.load(hsh) == {"a": 1}
+
+
+class TestJsonSerialization:
+    """The stdlib-json serializer that replaced orjson."""
+
+    def test_types_orjson_handled_natively(self):
+        import dataclasses
+        import datetime
+        import enum
+        import uuid
+
+        from pycse.hashcache import _json_dumps, _json_loads
+
+        class Color(enum.Enum):
+            RED = 1
+
+        @dataclasses.dataclass
+        class Point:
+            x: int
+            y: int
+
+        u = uuid.UUID(int=1)
+        data = {
+            "dt": datetime.datetime(2026, 1, 2, 3, 4, 5),
+            "d": datetime.date(2026, 1, 2),
+            "u": u,
+            "e": Color.RED,
+            "p": Point(1, 2),
+        }
+        out = _json_loads(_json_dumps(data))
+        assert out == {
+            "dt": "2026-01-02T03:04:05",
+            "d": "2026-01-02",
+            "u": str(u),
+            "e": 1,
+            "p": {"x": 1, "y": 2},
+        }
+
+    def test_user_default_and_numpy_from_default(self):
+        import numpy as np
+
+        from pycse.hashcache import _json_dumps, _json_loads
+
+        class Thing:
+            pass
+
+        out = _json_loads(_json_dumps({"t": Thing()}, default=lambda o: np.arange(3)))
+        assert out == {"t": [0, 1, 2]}
+
+        with pytest.raises(TypeError):
+            _json_dumps({"t": Thing()})
+
+    def test_output_is_compact_utf8_bytes(self):
+        from pycse.hashcache import _json_dumps
+
+        assert _json_dumps({"a": [1, 2], "b": "é"}) == '{"a":[1,2],"b":"é"}'.encode("utf-8")
+
+    def test_reads_caches_written_by_orjson(self, tmp_path, monkeypatch):
+        """Values stored as orjson bytes before the switch still load."""
+        import sqlite3
+
+        monkeypatch.setattr(SqlCache, "cache", str(tmp_path / "c.sqlite"))
+
+        @SqlCache
+        def f(x):
+            return x
+
+        hsh = f.get_hash((1,), {})
+        with sqlite3.connect(SqlCache.cache) as con:
+            con.execute(
+                "INSERT INTO cache(hash, value) VALUES(?, ?)",
+                (hsh, b'{"output":{"__pycse_type__":"tuple","items":[1,2]}}'),
+            )
+        assert f(1) == (1, 2)
